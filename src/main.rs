@@ -28,6 +28,9 @@ const PATCH_VERIFY: [u8; 25] = [
     0xc3,
 ];
 
+const MEDIA_CORE_DLL: &str = "discord_media_core.dll";
+const LEGACY_HOST_EXE: &str = "DiscordDevelopment.exe";
+
 #[derive(Clone, Debug)]
 struct Section {
     name: String,
@@ -96,22 +99,23 @@ fn find_all_subslice(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
 impl<'a> Pe64<'a> {
     fn parse(buf: &'a [u8]) -> Result<Self, String> {
         if buf.len() < 0x100 || &buf[0..2] != b"MZ" {
-            return Err("Файл не является валидным PE-исполняемым файлом (нет MZ).".into());
+            return Err("File is not a valid PE image (missing MZ header).".into());
         }
-        let pe_off = read_u32(buf, 0x3c).ok_or("Некорректный DOS-заголовок.")? as usize;
+        let pe_off = read_u32(buf, 0x3c).ok_or("Invalid DOS header.")? as usize;
         if buf.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
-            return Err("Не найдена сигнатура PE.".into());
+            return Err("PE signature not found.".into());
         }
-        let machine = read_u16(buf, pe_off + 4).ok_or("Не удалось прочитать Machine.")?;
+        let machine = read_u16(buf, pe_off + 4).ok_or("Failed to read PE Machine field.")?;
         if machine != 0x8664 {
-            return Err(format!("Ожидается x64 бинарник (0x8664), получено 0x{machine:04x}."));
+            return Err(format!("Expected x64 binary (0x8664), found 0x{machine:04x}."));
         }
-        let num_sec = read_u16(buf, pe_off + 6).ok_or("Не удалось прочитать число секций.")? as usize;
-        let opt_size = read_u16(buf, pe_off + 20).ok_or("Не удалось прочитать OptionalHeaderSize.")? as usize;
+        let num_sec = read_u16(buf, pe_off + 6).ok_or("Failed to read section count.")? as usize;
+        let opt_size =
+            read_u16(buf, pe_off + 20).ok_or("Failed to read OptionalHeaderSize.")? as usize;
         let opt_off = pe_off + 24;
-        let magic = read_u16(buf, opt_off).ok_or("Не удалось прочитать OptionalHeader Magic.")?;
+        let magic = read_u16(buf, opt_off).ok_or("Failed to read OptionalHeader Magic.")?;
         if magic != 0x20b {
-            return Err(format!("Ожидается PE32+ (0x20b), получено 0x{magic:04x}."));
+            return Err(format!("Expected PE32+ (0x20b), found 0x{magic:04x}."));
         }
         let num_rvas = read_u32(buf, opt_off + 108).unwrap_or(0) as usize;
         let dd_off = opt_off + 112;
@@ -133,15 +137,15 @@ impl<'a> Pe64<'a> {
         let mut sections = Vec::with_capacity(num_sec);
         for i in 0..num_sec {
             let o = sec_off + i * 40;
-            let raw_name = buf.get(o..o + 8).ok_or("Обрезана таблица секций.")?;
+            let raw_name = buf.get(o..o + 8).ok_or("Truncated section table.")?;
             let end = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
             let name = String::from_utf8_lossy(&raw_name[..end]).into_owned();
             sections.push(Section {
                 name,
-                vsize: read_u32(buf, o + 8).ok_or("Ошибка чтения секции.")?,
-                vaddr: read_u32(buf, o + 12).ok_or("Ошибка чтения секции.")?,
-                raw_size: read_u32(buf, o + 16).ok_or("Ошибка чтения секции.")?,
-                raw_ptr: read_u32(buf, o + 20).ok_or("Ошибка чтения секции.")?,
+                vsize: read_u32(buf, o + 8).ok_or("Failed to read section header.")?,
+                vaddr: read_u32(buf, o + 12).ok_or("Failed to read section header.")?,
+                raw_size: read_u32(buf, o + 16).ok_or("Failed to read section header.")?,
+                raw_ptr: read_u32(buf, o + 20).ok_or("Failed to read section header.")?,
             });
         }
 
@@ -158,7 +162,7 @@ impl<'a> Pe64<'a> {
         self.sections
             .iter()
             .find(|s| s.name == name)
-            .ok_or_else(|| format!("Не найдена секция {name}."))
+            .ok_or_else(|| format!("Section {name} not found."))
     }
 
     fn rva_to_off(&self, rva: u32) -> Option<usize> {
@@ -224,8 +228,8 @@ impl<'a> Pe64<'a> {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let o = base + mid * 12;
-            let begin = read_u32(self.buf, o).ok_or("Ошибка чтения .pdata.")?;
-            let end = read_u32(self.buf, o + 4).ok_or("Ошибка чтения .pdata.")?;
+            let begin = read_u32(self.buf, o).ok_or("Failed to read .pdata.")?;
+            let end = read_u32(self.buf, o + 4).ok_or("Failed to read .pdata.")?;
             if rva < begin {
                 hi = mid;
             } else if rva >= end {
@@ -244,16 +248,24 @@ impl<'a> Pe64<'a> {
         let Some(mut off) = self.rva_to_off(self.reloc_rva) else {
             return false;
         };
-        let end = off.saturating_add(self.reloc_size as usize).min(self.buf.len());
+        let end = off
+            .saturating_add(self.reloc_size as usize)
+            .min(self.buf.len());
         while off + 8 <= end {
-            let Some(page_rva) = read_u32(self.buf, off) else { break };
-            let Some(block_size) = read_u32(self.buf, off + 4) else { break };
+            let Some(page_rva) = read_u32(self.buf, off) else {
+                break;
+            };
+            let Some(block_size) = read_u32(self.buf, off + 4) else {
+                break;
+            };
             if block_size < 8 {
                 break;
             }
             let n = ((block_size as usize) - 8) / 2;
             for i in 0..n {
-                let Some(entry) = read_u16(self.buf, off + 8 + i * 2) else { break };
+                let Some(entry) = read_u16(self.buf, off + 8 + i * 2) else {
+                    break;
+                };
                 let rtype = entry >> 12;
                 let rva = page_rva.wrapping_add((entry & 0x0fff) as u32);
                 if rtype != 0 && rva >= start_rva && rva < end_rva {
@@ -354,10 +366,15 @@ fn find_start_cas_match(slice: &[u8]) -> Result<StartCasMatch, String> {
             continue;
         }
 
-        // Check branch immediately after `lock cmpxchg`
-        let jnz_info = if ins_end + 6 <= slice.len() && slice[ins_end] == 0x0f && slice[ins_end + 1] == 0x85 {
+        let jnz_info = if ins_end + 6 <= slice.len()
+            && slice[ins_end] == 0x0f
+            && slice[ins_end + 1] == 0x85
+        {
             Some((PatchState::NeedsPatch, vec![0x90, 0xe9]))
-        } else if ins_end + 6 <= slice.len() && slice[ins_end] == 0x90 && slice[ins_end + 1] == 0xe9 {
+        } else if ins_end + 6 <= slice.len()
+            && slice[ins_end] == 0x90
+            && slice[ins_end + 1] == 0xe9
+        {
             Some((PatchState::AlreadyPatched, vec![0x90, 0xe9]))
         } else if slice[ins_end] == 0x75 {
             Some((PatchState::NeedsPatch, vec![0xeb]))
@@ -375,11 +392,10 @@ fn find_start_cas_match(slice: &[u8]) -> Result<StartCasMatch, String> {
         let src_reg = reg | if (rex & 0x04) != 0 { 8 } else { 0 };
         let win_start = i.saturating_sub(24);
 
-        // Find the closest preceding `mov <src_reg>, 1|2` (8-bit or zero-extended 32-bit)
         let mut mov_found: Option<(usize, PatchState)> = None;
         let mut j = win_start;
         while j < i {
-            let mut candidate: Option<(usize, u8, usize)> = None; // (imm_pos, imm_val, ins_len)
+            let mut candidate: Option<(usize, u8, usize)> = None;
 
             if src_reg < 4 {
                 if j + 2 <= i && slice[j] == 0xb0 + src_reg {
@@ -454,7 +470,7 @@ fn find_start_cas_match(slice: &[u8]) -> Result<StartCasMatch, String> {
 
     if matches.len() != 1 {
         return Err(format!(
-            "Ожидался ровно 1 паттерн lock cmpxchg + jnz в start_host_check, найдено: {}.",
+            "Expected 1 lock cmpxchg + jnz pattern in start_host_check, found {}.",
             matches.len()
         ));
     }
@@ -467,14 +483,17 @@ fn resolve_start_host_check(pe: &Pe64) -> Result<ResolvedPatch, String> {
 
     let rdata_start = rdata.raw_ptr as usize;
     let rdata_end = rdata_start + rdata.raw_size as usize;
-    let rdata_slice = pe.buf.get(rdata_start..rdata_end).ok_or("Обрезана секция .rdata.")?;
+    let rdata_slice = pe
+        .buf
+        .get(rdata_start..rdata_end)
+        .ok_or("Truncated .rdata section.")?;
 
     let mut target_rvas = BTreeSet::new();
     for rel in find_all_subslice(rdata_slice, b"krisp-host-check") {
         target_rvas.insert(rdata.vaddr + rel as u32);
     }
     if target_rvas.is_empty() {
-        return Err("Строка 'krisp-host-check' не найдена.".into());
+        return Err("String 'krisp-host-check' not found.".into());
     }
 
     let text_start = text.raw_ptr as usize;
@@ -502,16 +521,18 @@ fn resolve_start_host_check(pe: &Pe64) -> Result<ResolvedPatch, String> {
 
     if fn_candidates.len() != 1 {
         return Err(format!(
-            "Ожидалась ровно 1 функция для 'krisp-host-check', найдено: {}.",
+            "Expected 1 function referencing 'krisp-host-check', found {}.",
             fn_candidates.len()
         ));
     }
     let (fn_begin, fn_end) = *fn_candidates.iter().next().unwrap();
-    let fn_off = pe.rva_to_off(fn_begin).ok_or("Ошибка конвертации RVA start_host_check.")?;
+    let fn_off = pe
+        .rva_to_off(fn_begin)
+        .ok_or("Failed to convert start_host_check RVA.")?;
     let scan_len = ((fn_end - fn_begin) as usize).min(0x90);
     let slice = buf
         .get(fn_off..fn_off + scan_len)
-        .ok_or("Обрезана функция start_host_check.")?;
+        .ok_or("Truncated start_host_check function.")?;
 
     let m = find_start_cas_match(slice)?;
     let mov_rva = fn_begin + m.mov_imm_rel as u32;
@@ -519,7 +540,7 @@ fn resolve_start_host_check(pe: &Pe64) -> Result<ResolvedPatch, String> {
     if pe.has_reloc_in_range(mov_rva, mov_rva + 1)
         || pe.has_reloc_in_range(jnz_rva, jnz_rva + m.jnz_patch.len() as u32)
     {
-        return Err("Найдена релокация в области патча start_host_check.".into());
+        return Err("Relocation overlaps start_host_check patch bytes.".into());
     }
 
     let edits = vec![
@@ -536,8 +557,8 @@ fn resolve_start_host_check(pe: &Pe64) -> Result<ResolvedPatch, String> {
     ];
 
     Ok(ResolvedPatch {
-        name: "krisp::host_check::start (мгновенный статус Signed)",
-        rva: fn_begin + m.mov_imm_rel as u32,
+        name: "krisp::host_check::start (immediate Signed status)",
+        rva: mov_rva,
         file_off: fn_off + m.mov_imm_rel,
         edits,
         state: m.state,
@@ -548,7 +569,7 @@ fn resolve_verify_host_signature(pe: &Pe64) -> Result<ResolvedPatch, String> {
     let text = pe.section(".text")?;
     let wvt_iat_rva = pe
         .find_import_iat_rva("wintrust.dll", "WinVerifyTrust")
-        .ok_or("Импорт wintrust.dll!WinVerifyTrust не найден.")?;
+        .ok_or("Import wintrust.dll!WinVerifyTrust not found.")?;
 
     let text_start = text.raw_ptr as usize;
     let text_end = text_start + text.raw_size as usize;
@@ -583,7 +604,9 @@ fn resolve_verify_host_signature(pe: &Pe64) -> Result<ResolvedPatch, String> {
 
     let mut matched = Vec::new();
     for (fn_begin, fn_end) in wvt_fns {
-        let Some(f_start) = pe.rva_to_off(fn_begin) else { continue };
+        let Some(f_start) = pe.rva_to_off(fn_begin) else {
+            continue;
+        };
         let f_len = (fn_end - fn_begin) as usize;
         let f_end = f_start + f_len;
         if f_end > buf.len() {
@@ -599,7 +622,8 @@ fn resolve_verify_host_signature(pe: &Pe64) -> Result<ResolvedPatch, String> {
                 if let Some(str_off) = pe.rva_to_off(dst) {
                     let window_end = (str_off + 96).min(buf.len());
                     let window = &buf[str_off..window_end];
-                    if !find_all_subslice(window, b"no valid Authenticode signature (WinVerifyTrust ").is_empty()
+                    if !find_all_subslice(window, b"no valid Authenticode signature (WinVerifyTrust ")
+                        .is_empty()
                         && !find_all_subslice(window, b", last error ").is_empty()
                         && find_all_subslice(window, b" has no valid Authenticode").is_empty()
                     {
@@ -617,17 +641,17 @@ fn resolve_verify_host_signature(pe: &Pe64) -> Result<ResolvedPatch, String> {
 
     if matched.len() != 1 {
         return Err(format!(
-            "Ожидалась ровно 1 функция verify_host_signature, найдено: {}.",
+            "Expected 1 verify_host_signature function, found {}. Make sure you selected discord_media_core.dll (new builds) or DiscordDevelopment.exe (older builds).",
             matched.len()
         ));
     }
 
     let (fn_begin, fn_end, f_start) = matched[0];
     if (fn_end - fn_begin) < PATCH_VERIFY.len() as u32 {
-        return Err("Функция verify_host_signature слишком короткая для патча.".into());
+        return Err("verify_host_signature function is too small to patch.".into());
     }
     if pe.has_reloc_in_range(fn_begin, fn_begin + PATCH_VERIFY.len() as u32) {
-        return Err("Найдена релокация в начале verify_host_signature.".into());
+        return Err("Relocation overlaps verify_host_signature prologue.".into());
     }
 
     let current = &buf[f_start..f_start + PATCH_VERIFY.len()];
@@ -638,7 +662,7 @@ fn resolve_verify_host_signature(pe: &Pe64) -> Result<ResolvedPatch, String> {
     };
 
     Ok(ResolvedPatch {
-        name: "krisp::host_check::verify (обход WinVerifyTrust)",
+        name: "krisp::host_check::verify (WinVerifyTrust bypass)",
         rva: fn_begin,
         file_off: f_start,
         edits: vec![PatchEdit {
@@ -650,36 +674,103 @@ fn resolve_verify_host_signature(pe: &Pe64) -> Result<ResolvedPatch, String> {
     })
 }
 
-fn default_phoenix_path() -> Option<PathBuf> {
+fn discover_default_target() -> Option<PathBuf> {
     let local = env::var_os("LOCALAPPDATA")?;
-    let p = PathBuf::from(local)
-        .join("DiscordPhoenix")
-        .join("DiscordDevelopment.exe");
-    if p.is_file() { Some(p) } else { None }
+    let base = PathBuf::from(local).join("DiscordPhoenix");
+    let dll = base.join(MEDIA_CORE_DLL);
+    if dll.is_file() {
+        return Some(dll);
+    }
+    let exe = base.join(LEGACY_HOST_EXE);
+    if exe.is_file() {
+        return Some(exe);
+    }
+    None
 }
 
-fn prompt_path() -> Result<PathBuf, String> {
-    let def = default_phoenix_path();
-    println!("Введи путь до DiscordDevelopment.exe (или перетащи файл в окно):");
-    if let Some(ref d) = def {
-        println!("Enter = путь по умолчанию: {}", d.display());
+fn resolve_target_path(input: PathBuf) -> Result<(PathBuf, Option<String>), String> {
+    if input.is_dir() {
+        let dll = input.join(MEDIA_CORE_DLL);
+        if dll.is_file() {
+            return Ok((dll, Some(format!("Selected {MEDIA_CORE_DLL} from folder."))));
+        }
+        let exe = input.join(LEGACY_HOST_EXE);
+        if exe.is_file() {
+            return Ok((exe, Some(format!("Selected {LEGACY_HOST_EXE} from folder."))));
+        }
+        return Err(format!(
+            "Neither {MEDIA_CORE_DLL} nor {LEGACY_HOST_EXE} was found in: {}",
+            input.display()
+        ));
     }
-    print!("> ");
-    let _ = io::stdout().flush();
 
+    if !input.is_file() {
+        return Err(format!("File not found: {}", input.display()));
+    }
+
+    let is_exe = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if is_exe {
+        if let Some(parent) = input.parent() {
+            let sibling_dll = parent.join(MEDIA_CORE_DLL);
+            if sibling_dll.is_file() {
+                return Ok((
+                    sibling_dll,
+                    Some(format!(
+                        "Found {MEDIA_CORE_DLL} next to the executable; targeting the DLL instead."
+                    )),
+                ));
+            }
+        }
+    }
+
+    Ok((input, None))
+}
+
+fn read_line_trimmed() -> Result<String, String> {
     let mut line = String::new();
     io::stdin()
         .read_line(&mut line)
-        .map_err(|e| format!("Ошибка чтения ввода: {e}"))?;
-    let trimmed = line.trim().trim_matches('"').trim_matches('\'').trim();
+        .map_err(|e| format!("Failed to read input: {e}"))?;
+    Ok(line.trim().to_string())
+}
 
+fn prompt_manual_path() -> Result<PathBuf, String> {
+    println!("Enter path to {MEDIA_CORE_DLL} (or Discord Phoenix folder, or drag-and-drop):");
+    print!("> ");
+    let _ = io::stdout().flush();
+
+    let raw = read_line_trimmed()?;
+    let trimmed = raw.trim_matches('"').trim_matches('\'').trim();
     if trimmed.is_empty() {
-        if let Some(d) = def {
-            return Ok(d);
-        }
-        return Err("Путь не указан.".into());
+        return Err("No path provided.".into());
     }
     Ok(PathBuf::from(trimmed))
+}
+
+fn prompt_target_interactive() -> Result<PathBuf, String> {
+    if let Some(detected) = discover_default_target() {
+        println!("Found Discord Phoenix binary:");
+        println!("  {}\n", detected.display());
+        loop {
+            print!("Use this path? [Y/n]: ");
+            let _ = io::stdout().flush();
+            let ans = read_line_trimmed()?.to_ascii_lowercase();
+            match ans.as_str() {
+                "" | "y" | "yes" => return Ok(detected),
+                "n" | "no" => {
+                    println!();
+                    return prompt_manual_path();
+                }
+                _ => println!("Please enter Y or n."),
+            }
+        }
+    }
+
+    println!("Could not auto-detect Discord Phoenix in %LOCALAPPDATA%\\DiscordPhoenix.\n");
+    prompt_manual_path()
 }
 
 fn apply_patches(path: &Path, patches: &[ResolvedPatch]) -> Result<(), String> {
@@ -689,9 +780,9 @@ fn apply_patches(path: &Path, patches: &[ResolvedPatch]) -> Result<(), String> {
         .open(path)
         .map_err(|e| {
             if e.raw_os_error() == Some(32) || e.kind() == io::ErrorKind::PermissionDenied {
-                "Файл заблокирован! Полностью закрой Discord Phoenix (в том числе в трее) и запусти патчер снова.".to_string()
+                "File is locked. Fully close Discord Phoenix (including the tray icon) and try again.".to_string()
             } else {
-                format!("Не удалось открыть файл для записи: {e}")
+                format!("Failed to open file for writing: {e}")
             }
         })?;
 
@@ -701,27 +792,28 @@ fn apply_patches(path: &Path, patches: &[ResolvedPatch]) -> Result<(), String> {
         }
         for edit in &p.edits {
             file.seek(SeekFrom::Start(edit.file_off as u64))
-                .map_err(|e| format!("Ошибка seek: {e}"))?;
+                .map_err(|e| format!("Seek failed: {e}"))?;
             file.write_all(&edit.bytes)
-                .map_err(|e| format!("Ошибка записи патча {}: {e}", p.name))?;
+                .map_err(|e| format!("Failed to write patch {}: {e}", p.name))?;
         }
     }
     file.sync_all()
-        .map_err(|e| format!("Ошибка сброса буфера на диск: {e}"))?;
+        .map_err(|e| format!("Failed to flush file to disk: {e}"))?;
 
-    let mut verify_file = File::open(path).map_err(|e| format!("Ошибка проверки записи: {e}"))?;
+    let mut verify_file =
+        File::open(path).map_err(|e| format!("Failed to reopen file for verification: {e}"))?;
     for p in patches {
         for edit in &p.edits {
             verify_file
                 .seek(SeekFrom::Start(edit.file_off as u64))
-                .map_err(|e| format!("Ошибка seek при проверке: {e}"))?;
+                .map_err(|e| format!("Seek failed during verification: {e}"))?;
             let mut check = vec![0u8; edit.bytes.len()];
             verify_file
                 .read_exact(&mut check)
-                .map_err(|e| format!("Ошибка чтения при проверке: {e}"))?;
+                .map_err(|e| format!("Read failed during verification: {e}"))?;
             if check != edit.bytes {
                 return Err(format!(
-                    "Проверка записанных байтов не прошла для {} @ 0x{:x}.",
+                    "Verification mismatch for {} @ RVA 0x{:x}.",
                     p.name, edit.rva
                 ));
             }
@@ -734,7 +826,7 @@ fn pause_if_needed(no_pause: bool) {
     if no_pause {
         return;
     }
-    print!("\nНажми Enter для выхода...");
+    print!("\nPress Enter to exit...");
     let _ = io::stdout().flush();
     let mut buf = String::new();
     let _ = io::stdin().read_line(&mut buf);
@@ -758,27 +850,31 @@ fn run() -> Result<bool, String> {
         }
     }
 
-    println!("=== Discord Phoenix Krisp Patcher v{} ===\n", env!("CARGO_PKG_VERSION"));
+    println!(
+        "=== Discord Phoenix Krisp Patcher v{} ===\n",
+        env!("CARGO_PKG_VERSION")
+    );
 
-    let target = match cli_path {
+    let raw_target = match cli_path {
         Some(p) => p,
-        None => prompt_path()?,
+        None => prompt_target_interactive()?,
     };
 
-    if !target.is_file() {
-        return Err(format!("Файл не найден: {}", target.display()));
+    let (target, note) = resolve_target_path(raw_target)?;
+    if let Some(msg) = note {
+        println!("[INFO] {msg}");
     }
 
-    println!("Анализ: {} ...", target.display());
-    let data = std::fs::read(&target).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    println!("Analyzing: {} ...", target.display());
+    let data = std::fs::read(&target).map_err(|e| format!("Failed to read file: {e}"))?;
     let pe = Pe64::parse(&data)?;
 
     let mut patches = Vec::new();
     match resolve_start_host_check(&pe) {
         Ok(p1) => patches.push(p1),
         Err(warn) => {
-            println!("  [WARN] Патч #1 (start_host_check) пропущен: {warn}");
-            println!("         Фоллбэк на патч #2 (verify_host_signature) — Krisp всё равно заработает.");
+            println!("  [WARN] Patch #1 (start_host_check) skipped: {warn}");
+            println!("         Falling back to patch #2 (verify_host_signature) - Krisp will still work.");
         }
     }
 
@@ -787,18 +883,18 @@ fn run() -> Result<bool, String> {
 
     for p in &patches {
         let status = match p.state {
-            PatchState::AlreadyPatched => "уже пропатчено",
-            PatchState::NeedsPatch => "готово к патчу",
+            PatchState::AlreadyPatched => "already patched",
+            PatchState::NeedsPatch => "ready to patch",
         };
         let total_bytes: usize = p.edits.iter().map(|e| e.bytes.len()).sum();
         println!(
-            "  [OK] {} @ RVA 0x{:x} (offset 0x{:x}, {} байт) — {}",
+            "  [OK] {} @ RVA 0x{:x} (offset 0x{:x}, {} bytes) - {}",
             p.name, p.rva, p.file_off, total_bytes, status
         );
     }
 
     if check_only {
-        println!("\nРежим --check: файл не изменялся.");
+        println!("\nCheck mode (--check): file was not modified.");
         return Ok(no_pause);
     }
 
@@ -806,15 +902,15 @@ fn run() -> Result<bool, String> {
         .iter()
         .all(|p| matches!(p.state, PatchState::AlreadyPatched))
     {
-        println!("\nФайл уже полностью пропатчен — изменений не требуется.");
+        println!("\nAlready patched - no changes needed.");
         return Ok(no_pause);
     }
 
     drop(data);
     apply_patches(&target, &patches)?;
 
-    println!("\nГотово! Krisp-патч успешно применён и проверен.");
-    println!("Теперь запусти Discord Phoenix — Krisp заработает сразу при старте.");
+    println!("\nDone! Krisp patch applied and verified.");
+    println!("Launch Discord Phoenix now - Krisp will work immediately on startup.");
     Ok(no_pause)
 }
 
@@ -831,7 +927,7 @@ fn main() {
             pause_if_needed(no_pause);
         }
         Err(err) => {
-            eprintln!("\n[ОШИБКА] {err}");
+            eprintln!("\n[ERROR] {err}");
             pause_if_needed(no_pause_arg);
             std::process::exit(1);
         }
@@ -844,7 +940,6 @@ mod tests {
 
     #[test]
     fn cas_real_cl_rbx_jnz32() {
-        // mov cl, 1; xor eax, eax; lock cmpxchg [rbx], cl; jnz +0x10a
         let code = [
             0x31, 0xf6, 0xb1, 0x01, 0x31, 0xc0, 0xf0, 0x0f, 0xb0, 0x0b, 0x0f, 0x85, 0x0a, 0x01,
             0x00, 0x00,
@@ -864,7 +959,6 @@ mod tests {
 
     #[test]
     fn cas_rex_sil_r14_disp8_jnz8() {
-        // xor eax, eax; mov sil, 1; lock cmpxchg [r14+0x10], sil; jnz +0x20
         let code = [
             0x31, 0xc0, 0x40, 0xb6, 0x01, 0xf0, 0x41, 0x0f, 0xb0, 0x76, 0x10, 0x75, 0x20,
         ];
@@ -877,12 +971,14 @@ mod tests {
         let mut patched = code;
         patched[m.mov_imm_rel] = 0x02;
         patched[m.jnz_rel] = 0xeb;
-        assert_eq!(find_start_cas_match(&patched).unwrap().state, PatchState::AlreadyPatched);
+        assert_eq!(
+            find_start_cas_match(&patched).unwrap().state,
+            PatchState::AlreadyPatched
+        );
     }
 
     #[test]
     fn cas_r8b_sib_rsp_disp8_mov32() {
-        // mov r8d, 1; xor eax, eax; lock cmpxchg [rsp+0x28], r8b; jnz +0x44
         let code = [
             0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x31, 0xc0, 0xf0, 0x44, 0x0f, 0xb0, 0x44, 0x24,
             0x28, 0x0f, 0x85, 0x44, 0x00, 0x00, 0x00,
@@ -892,5 +988,32 @@ mod tests {
         assert_eq!(m.mov_imm_rel, 2);
         assert_eq!(m.jnz_rel, 15);
         assert_eq!(m.jnz_patch, vec![0x90, 0xe9]);
+    }
+
+    #[test]
+    fn resolve_target_prefers_sibling_dll_and_dir() {
+        let tmp = env::temp_dir().join(format!("krisp_patcher_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join(LEGACY_HOST_EXE);
+        let dll = tmp.join(MEDIA_CORE_DLL);
+        std::fs::write(&exe, b"exe").unwrap();
+
+        // Older build: only exe exists
+        let (p1, _) = resolve_target_path(exe.clone()).unwrap();
+        assert_eq!(p1, exe);
+        let (p2, _) = resolve_target_path(tmp.clone()).unwrap();
+        assert_eq!(p2, exe);
+
+        // New build: dll exists alongside exe
+        std::fs::write(&dll, b"dll").unwrap();
+        let (p3, note3) = resolve_target_path(exe).unwrap();
+        assert_eq!(p3, dll);
+        assert!(note3.is_some());
+        let (p4, note4) = resolve_target_path(tmp.clone()).unwrap();
+        assert_eq!(p4, dll);
+        assert!(note4.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
